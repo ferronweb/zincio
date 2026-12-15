@@ -10,9 +10,9 @@ use std::task::{Context, Poll};
 use mio::Interest;
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
-    self as WinSock, AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_STORAGE,
-    SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, WSAEADDRINUSE, WSAEALREADY,
-    WSAEINPROGRESS, WSAEINVAL, WSAENOTCONN, WSAEWOULDBLOCK, WSAID_CONNECTEX, WSA_IO_PENDING,
+    self as WinSock, AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET,
+    SOCKET_ERROR, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, WSAEADDRINUSE, WSAEALREADY,
+    WSAEINPROGRESS, WSAEINVAL, WSAEWOULDBLOCK, WSAID_CONNECTEX, WSA_IO_PENDING,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -337,22 +337,32 @@ impl<'a> ConnectOp<'a> {
             return Poll::Ready(Err(io::Error::from_raw_os_error(socket_error)));
         }
 
-        let mut peer = SOCKADDR_STORAGE::default();
-        let mut peer_len = std::mem::size_of::<SOCKADDR_STORAGE>() as i32;
-        let getpeername_result = unsafe {
-            WinSock::getpeername(
-                socket,
-                (&raw mut peer).cast::<SOCKADDR>(),
-                &raw mut peer_len,
+        // On Windows, getpeername() succeeds even while the socket is still
+        // in SYN_SENT (it reports the peer recorded by connect()), so it
+        // cannot serve as the connect-completion signal: a socket treated as
+        // connected this early fails its first WSARecv with WSAENOTCONN
+        // (10057). Use select() writability instead - it fires when the
+        // handshake completes or fails - confirmed by a final SO_ERROR read.
+        let mut write_set = WinSock::FD_SET::default();
+        write_set.fd_count = 1;
+        write_set.fd_array[0] = socket;
+        let timeout = WinSock::TIMEVAL {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let select_result = unsafe {
+            WinSock::select(
+                0,
+                std::ptr::null_mut(),
+                &raw mut write_set,
+                std::ptr::null_mut(),
+                &raw const timeout,
             )
         };
 
-        if getpeername_result == SOCKET_ERROR {
+        if select_result == SOCKET_ERROR {
             let err_code = unsafe { WinSock::WSAGetLastError() };
-            if matches!(
-                err_code,
-                WSAEINPROGRESS | WSAEALREADY | WSAEWOULDBLOCK | WSAENOTCONN
-            ) {
+            if matches!(err_code, WSAEINPROGRESS | WSAEALREADY | WSAEWOULDBLOCK) {
                 if let Err(err) =
                     driver.submit_poll(self.handle, cx.waker().clone(), Interest::WRITABLE)
                 {
@@ -362,6 +372,46 @@ impl<'a> ConnectOp<'a> {
             }
 
             return Poll::Ready(Err(io::Error::from_raw_os_error(err_code)));
+        }
+
+        if select_result == 0 {
+            // Still not writable: the handshake is in progress. Wait for the
+            // AFD driver to report writability, then re-check.
+            if let Err(err) =
+                driver.submit_poll(self.handle, cx.waker().clone(), Interest::WRITABLE)
+            {
+                return Poll::Ready(Err(err));
+            }
+            return Poll::Pending;
+        }
+
+        // Writable: the handshake completed or failed. A failed connect also
+        // makes the socket writable, so confirm the outcome via SO_ERROR.
+        let mut socket_error: i32 = 0;
+        let mut socket_error_len = std::mem::size_of::<i32>() as i32;
+        let getsockopt_result = unsafe {
+            WinSock::getsockopt(
+                socket,
+                SOL_SOCKET,
+                WinSock::SO_ERROR,
+                (&raw mut socket_error).cast(),
+                &raw mut socket_error_len,
+            )
+        };
+        if getsockopt_result == SOCKET_ERROR {
+            let error = io::Error::from_raw_os_error(unsafe { WinSock::WSAGetLastError() });
+            if error.kind() == io::ErrorKind::WouldBlock {
+                if let Err(err) =
+                    driver.submit_poll(self.handle, cx.waker().clone(), Interest::WRITABLE)
+                {
+                    return Poll::Ready(Err(err));
+                }
+                return Poll::Pending;
+            }
+            return Poll::Ready(Err(error));
+        }
+        if socket_error != 0 {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(socket_error)));
         }
 
         Poll::Ready(Ok(()))
