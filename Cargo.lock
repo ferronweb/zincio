@@ -498,7 +498,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -865,7 +865,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zincio"
-version = "0.2.30"
+version = "0.2.31"
 dependencies = [
  "async-channel",
  "cc",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "zincio-hyper"
-version = "0.2.30"
+version = "0.2.31"
 dependencies = [
  "futures-util",
  "hyper",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "zincio-quinn"
-version = "0.2.30"
+version = "0.2.31"
 dependencies = [
  "quinn",
  "zincio",
