@@ -868,6 +868,7 @@ name = "zincio"
 version = "0.2.30"
 dependencies = [
  "async-channel",
+ "cc",
  "crossbeam-queue",
  "futures-util",
  "io-uring 0.6.4",

@@ -1,11 +1,6 @@
 fn main() {
-    // Older versions of `libc` crate used `RUST_LIBC_UNSTABLE_MUSL_V1_2_3`,
-    // but more recent ones use `CARGO_CFG_LIBC_UNSTABLE_MUSL_V1_2_3` instead.
-    let musl = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "musl";
-    let musl_v1_2_3 = std::env::var("CARGO_CFG_LIBC_UNSTABLE_MUSL_V1_2_3").is_ok();
-    println!("cargo:rerun-if-env-changed=CARGO_CFG_LIBC_UNSTABLE_MUSL_V1_2_3");
     println!("cargo:rustc-check-cfg=cfg(musl_v1_2_3)");
-    if musl && musl_v1_2_3 {
+    if check_musl_v1_2_3() {
         println!("cargo:rustc-cfg=musl_v1_2_3");
     }
 
@@ -51,4 +46,42 @@ fn main() {
     {
         println!("cargo:rustc-cfg=syscall_accept4");
     }
+}
+
+fn check_musl_v1_2_3() -> bool {
+    if std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() != "musl" {
+        return false; // Not musl
+    }
+
+    // Check if a sample C program with statx would compile, if it does,
+    // assume musl v1.2.3+ is installed.
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let src_path = out_dir.join("probe_statx.c");
+    let exe_path = out_dir.join("probe_statx");
+
+    let code = r#"
+        #define _GNU_SOURCE
+        #include <fcntl.h>
+        #include <sys/stat.h>
+
+        int main(void) {
+            struct statx stx;
+            return statx(AT_FDCWD, ".", 0, STATX_BASIC_STATS, &stx);
+        }
+    "#;
+
+    if std::fs::write(&src_path, code).is_err() {
+        return false;
+    }
+
+    let mut cmd = cc::Build::new().get_compiler().to_command();
+    cmd.arg(&src_path).arg("-o").arg(&exe_path);
+
+    // Match static vs dynamic CRT linking configured for Rust (some targets have dynamic)
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if features.split(',').any(|f| f == "crt-static") {
+        cmd.arg("-static");
+    }
+
+    cmd.status().is_ok_and(|s| s.success())
 }
