@@ -345,10 +345,6 @@ impl UringDriver {
     ) -> bool {
         let mut interrupt = false;
 
-        // `wakers` is SmallVec<[Waker; 16]> — up to 16 completions stay on
-        // the stack; larger bursts (e.g. 1k accept flood) spill once to the
-        // heap instead of allocating a fresh Vec per burst. The caller reuses
-        // the allocation across calls when possible.
         let cq = ring.completion();
 
         for cqe in cq {

@@ -88,13 +88,9 @@ pub struct WriteHalf<T> {
 /// Split an object implementing both `AsyncRead` and `AsyncWrite` into two
 /// independently usable halves.
 ///
-/// The halves share ownership of the original object via an `Arc<AsyncMutex<T>>`
-/// so they may be used concurrently in async contexts.
-///
-/// Note: this is a simple, owned split helper — it clones an `Arc` around
-/// a mutex protecting the whole I/O object. It does not provide lock-free
-/// simultaneous read/write on the underlying object; callers still need to
-/// tolerate possible contention on the mutex.
+/// This is a simple, owned split helper which shared ownership of the original
+/// object via a shared mutex, so they may be used concurrently in async contexts.
+/// However, this is not a lock-free simultaneous read/write implementation.
 pub fn split<T>(io: T) -> (ReadHalf<T>, WriteHalf<T>)
 where
     T: AsyncRead + AsyncWrite + 'static,
