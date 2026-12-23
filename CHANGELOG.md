@@ -5,6 +5,7 @@
 **Not yet released**
 
 - Fixed compilation error for musl libc targets without `CARGO_CFG_LIBC_UNSTABLE_MUSL_V1_2_3` environment variable set ([GitHub issue](https://github.com/ferronweb/zincio/issues/36))
+- Fixed intermittent issue with poll-mode TCP connections on Windows due to the connect function returning before TCP handshake has completed ([thank you, @cocoon](https://github.com/ferronweb/zincio/pull/39))
 
 ## `zincio` 0.2.30
 
