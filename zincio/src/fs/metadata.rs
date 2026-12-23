@@ -52,7 +52,7 @@ impl Metadata {
     }
 
     /// Creates a new `Metadata` from a `libc::statx` structure.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_env = "gnu", musl_v1_2_3)))]
     #[inline]
     pub(crate) fn from_statx(st: libc::statx) -> Self {
         Self {

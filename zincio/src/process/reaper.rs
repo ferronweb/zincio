@@ -67,7 +67,7 @@ struct WaitContext {
 unsafe impl Send for WaitContext {}
 
 #[cfg(windows)]
-unsafe extern "system" fn wait_callback(ctx: *mut std::ffi::c_void, _timed_out: bool) {
+unsafe extern "system" fn wait_callback(ctx: *mut std::ffi::c_void, _timed_out: u8) {
     let mut ctx = Box::from_raw(ctx.cast::<WaitContext>());
     let result = ctx.child.wait();
     if let Some(sender) = ctx.sender.take() {

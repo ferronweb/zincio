@@ -1,5 +1,11 @@
 # `zincio` change log
 
+## `zincio` UNRELEASED
+
+**Not yet released**
+
+- Fixed compilation error for musl libc targets without `CARGO_CFG_LIBC_UNSTABLE_MUSL_V1_2_3` environment variable set ([GitHub issue](https://github.com/ferronweb/zincio/issues/36))
+
 ## `zincio` 0.2.30
 
 **Released in November 16, 2026**
