@@ -316,7 +316,7 @@ impl UringDriver {
             }
         }
 
-        let mut wakers: SmallVec<[Waker; 16]> = SmallVec::new();
+        let mut wakers: SmallVec<Waker, 16> = SmallVec::new();
         let need_interrupt = {
             let mut ring = self.ring.borrow_mut();
             let mut state = self.state.borrow_mut();
@@ -341,7 +341,7 @@ impl UringDriver {
     fn drain_cq(
         ring: &mut IoUring,
         state: &mut DriverState,
-        wakers: &mut SmallVec<[Waker; 16]>,
+        wakers: &mut SmallVec<Waker, 16>,
     ) -> bool {
         let mut interrupt = false;
 
