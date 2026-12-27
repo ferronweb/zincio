@@ -67,6 +67,7 @@ impl Interval {
     ///
     /// Panics if the number of missed ticks when catching up overflows `u64`
     /// (only possible with an extremely large elapsed time and tiny period).
+    #[inline]
     pub async fn tick(&mut self) -> u64 {
         let now = Instant::now();
 

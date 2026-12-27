@@ -114,6 +114,7 @@ impl Sleep {
 
     /// Handles a submission that was woken immediately by the timer driver
     /// (duration rounded to zero or similar).
+    #[inline]
     fn handle_immediate_wakeup(&self, cx: &mut Context<'_>) -> Poll<()> {
         match self.zero_behavior {
             ZeroBehavior::Immediate => {
@@ -139,6 +140,7 @@ impl Sleep {
 impl Future for Sleep {
     type Output = ();
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
@@ -198,6 +200,7 @@ impl Future for Sleep {
 }
 
 impl Drop for Sleep {
+    #[inline]
     fn drop(&mut self) {
         // If we still have an outstanding timer handle, cancel it so the timer
         // won't hold onto our waker.

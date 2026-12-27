@@ -52,6 +52,7 @@ where
 {
     type Output = Result<F::Output, TimeoutError>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Safety: we don't move the fields out; we only create pinned projections.
         let this = unsafe { self.get_unchecked_mut() };
