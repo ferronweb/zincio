@@ -521,7 +521,18 @@ impl Driver for UringDriver {
 
     #[inline]
     fn deregister_handle(&self, handle: &InnerRawHandle) -> Result<(), io::Error> {
-        {
+        // Nothing can be in flight for this handle when no completion operation is
+        // outstanding on this ring and its own polls are not armed: then the cancel
+        // would only fail with ENOENT, one `io_uring_register` per closed handle.
+        let in_flight = {
+            let state = self.state.borrow();
+            !state.completions.is_empty()
+                || match state.registrations.get(handle.token.0) {
+                    Some(HandleRegistration::Poll(p)) => p.poll_read_armed || p.poll_write_armed,
+                    _ => false,
+                }
+        };
+        if in_flight {
             // Cancel any pending io_uring operations for this handle
             let ring = self.ring.borrow_mut();
             let _ = ring.submitter().register_sync_cancel(
