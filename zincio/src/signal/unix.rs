@@ -378,7 +378,15 @@ fn dispatch_loop(read_fd: RawFd, registry: &Arc<Registry>) {
             let err = io::Error::last_os_error();
             match err.kind() {
                 io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    // Sleep until the signal handler writes to the pipe.
+                    let mut ready = libc::pollfd {
+                        fd: read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `ready` is a valid `pollfd` for the one entry
+                    // passed, and `read_fd` stays open for this loop.
+                    unsafe { libc::poll(&raw mut ready, 1, -1) };
                     continue;
                 }
                 _ => continue,
