@@ -23,17 +23,8 @@ use rustc_hash::FxHashMap;
 
 /// Unix signal kind wrapper.
 ///
-/// Represents a Unix signal number. Common signal kinds are provided as
-/// convenience methods:
-/// - `SignalKind::interrupt()` - SIGINT (Ctrl-C)
-/// - `SignalKind::terminate()` - SIGTERM
-/// - `SignalKind::hangup()` - SIGHUP
-/// - `SignalKind::quit()` - SIGQUIT
-/// - `SignalKind::user_defined1()` - SIGUSR1
-/// - `SignalKind::user_defined2()` - SIGUSR2
-/// - `SignalKind::child()` - SIGCHLD
-/// - `SignalKind::alarm()` - SIGALRM
-/// - `SignalKind::pipe()` - SIGPIPE
+/// Represents a Unix signal number. Common signal kinds (such as SIGINT and SIGTERM)
+/// are provided as convenience methods.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SignalKind(libc::c_int);
 
