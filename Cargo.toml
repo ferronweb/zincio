@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.dependencies]
 zincio = { version = "=0.2.31", default-features = false }
 zincio-hyper = "=0.2.31"
-zincio-quinn = "=0.2.31"
+#zincio-quinn = "=0.2.31"
 
 [patch.crates-io]
 zincio = { path = "./zincio" }
