@@ -1,7 +1,5 @@
 use std::{
     cell::RefCell,
-    cmp::Reverse,
-    collections::BinaryHeap,
     task::Waker,
     time::{Duration, Instant},
 };
@@ -12,6 +10,8 @@ use slab::Slab;
 const NUM_LEVELS: usize = 7;
 /// Number of slots per level
 const SLOTS_PER_LEVEL: usize = 64;
+/// The type of bitmask that would fit every slot per lvel
+type SlotBitmask = u64;
 
 /// Unique identifier for a timer
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,9 +49,8 @@ struct TimingWheel {
     current_tick: u64,
     /// Generation counter for handling timer reuse
     generation_counter: u64,
-    /// Binary heap of (`expiration_tick`, `slab_index`, generation) for O(log n)
-    /// min-expiration tracking instead of O(n) scan on remove/expire.
-    expiration_heap: BinaryHeap<Reverse<(u64, usize, u64)>>,
+    /// The bit mask of wheel slots (used for min-expiration tracking).
+    expiration: [SlotBitmask; NUM_LEVELS],
 }
 
 impl TimingWheel {
@@ -62,7 +61,7 @@ impl TimingWheel {
             wheels: std::array::from_fn(|_| vec![Vec::new(); SLOTS_PER_LEVEL]),
             current_tick: 0,
             generation_counter: 0,
-            expiration_heap: BinaryHeap::new(),
+            expiration: std::array::from_fn(|_| 0),
         }
     }
 
@@ -78,29 +77,43 @@ impl TimingWheel {
         self.current_tick
     }
 
-    /// Get the nearest wakeup tick (absolute), if any timer is scheduled
-    /// This is amortized O(1) because stale heap entries are lazily cleaned.
+    /// Get the nearest wakeup tick (absolute), if any timer is scheduled.
     #[inline]
     pub fn nearest_wakeup(&mut self) -> Option<std::num::NonZeroU64> {
-        self.refresh_min_expiration();
-        self.expiration_heap
-            .peek()
-            .map(|&Reverse((tick, _, _))| tick)
-            .and_then(std::num::NonZeroU64::new)
-    }
+        let mut min_expiry = None;
 
-    /// Lazily refresh the minimum expiration tick by popping stale entries
-    /// from the binary heap. Amortized O(1), because only the heap top is inspected.
-    #[inline]
-    fn refresh_min_expiration(&mut self) {
-        while let Some(&Reverse((_tick, idx, gen))) = self.expiration_heap.peek() {
-            if let Some(entry) = self.entries.get(idx) {
-                if entry.generation == gen {
-                    return;
+        for (lvl, bitmap) in self.expiration.iter().enumerate() {
+            if *bitmap == 0 {
+                continue;
+            }
+
+            let cursor = (self.current_tick >> (6 * lvl)) & (SLOTS_PER_LEVEL as u64 - 1); // 64 slots -> 6 bits per level
+            #[allow(clippy::cast_possible_truncation)]
+            let rotated_bitmap = bitmap.rotate_right(cursor as u32); // Rotate bitmap so the current cursor aligns with bit 0
+
+            // Nearest occupied slot offset
+            let offset = rotated_bitmap.trailing_zeros();
+            let target_slot = (cursor + u64::from(offset)) & (SLOTS_PER_LEVEL as u64 - 1);
+
+            // Level 0 has exactly 1-tick precision, higher levels are coarser...
+            #[allow(clippy::cast_possible_truncation)]
+            for timer in &self.wheels[lvl][target_slot as usize] {
+                if let Some(entry) = self.entries.get(*timer) {
+                    if let Some(expiry_tick) = std::num::NonZeroU64::new(entry.expiration_tick) {
+                        if min_expiry.as_ref().is_none_or(|me| expiry_tick < *me) {
+                            min_expiry = Some(expiry_tick);
+                        }
+                    }
                 }
             }
-            self.expiration_heap.pop();
+
+            // Level 0 would be global minimum
+            if lvl == 0 {
+                break;
+            }
         }
+
+        min_expiry
     }
 
     /// Insert a timer that expires at the given tick
@@ -121,8 +134,7 @@ impl TimingWheel {
         });
 
         self.wheels[level][slot].push(slab_index);
-        self.expiration_heap
-            .push(Reverse((expiration_tick, slab_index, generation)));
+        self.expiration[level] |= 1 << slot;
 
         TimerHandle {
             slab_index,
@@ -144,32 +156,14 @@ impl TimingWheel {
                     .position(|&idx| idx == slab_index)
                 {
                     self.wheels[level][slot].remove(pos);
+                    if self.wheels[level][slot].is_empty() {
+                        self.expiration[level] &= !(1 << slot);
+                    }
                 }
 
                 self.entries.remove(slab_index);
-                self.refresh_min_expiration();
-                self.compact_expiration_heap();
             }
         }
-    }
-
-    /// Drop the heap entries of cancelled timers once they outnumber the live
-    /// ones. The lazy cleanup only pops stale entries from the top, so without
-    /// this a cancelled timer stays in the heap until its deadline would have
-    /// passed, and a timer cancelled and resubmitted on every wakeup grows the
-    /// heap without bound. Rebuilding costs O(live) and leaves at least that
-    /// much slack, so a removal stays amortized O(1).
-    #[inline]
-    fn compact_expiration_heap(&mut self) {
-        if self.expiration_heap.len() <= 2 * self.entries.len() + SLOTS_PER_LEVEL {
-            return;
-        }
-        let entries = &self.entries;
-        self.expiration_heap.retain(|&Reverse((_tick, idx, gen))| {
-            entries
-                .get(idx)
-                .is_some_and(|entry| entry.generation == gen)
-        });
     }
 
     /// Advance the timing wheel by the given number of ticks
@@ -213,9 +207,6 @@ impl TimingWheel {
             }
         }
 
-        // The binary heap lazily cleans stale entries in O(log n).
-        self.refresh_min_expiration();
-
         expired_wakers
     }
 
@@ -246,6 +237,7 @@ impl TimingWheel {
                         entry.slot = new_slot;
                     }
                     self.wheels[new_level][new_slot].push(slab_index);
+                    self.expiration[new_level] |= 1 << new_slot;
                 }
             }
         }
@@ -715,34 +707,6 @@ mod tests {
 
         let expired = wheel.advance(1000);
         assert_eq!(expired.len(), 50);
-    }
-
-    #[test]
-    fn test_timing_wheel_cancelled_timers_do_not_pile_up() {
-        let mut wheel = TimingWheel::new();
-        let counter = Arc::new(Mutex::new(0));
-
-        // A live timer due soon keeps the heap's top live, so the lazy cleanup
-        // never reaches the cancelled entries below it.
-        let _live = wheel.insert(mock_waker(counter.clone()), 10);
-
-        // A `Sleep` polled again before its deadline cancels and resubmits its
-        // timer: a busy connection with an hour-long timeout does this on every
-        // wakeup.
-        for _ in 0..10_000 {
-            let handle = wheel.insert(mock_waker(counter.clone()), 3_600_000);
-            wheel.remove(handle);
-        }
-
-        assert!(
-            wheel.expiration_heap.len() < 100,
-            "the heap holds {} entries for 1 live timer",
-            wheel.expiration_heap.len()
-        );
-        assert_eq!(
-            wheel.nearest_wakeup(),
-            Some(std::num::NonZeroU64::new(10).unwrap())
-        );
     }
 
     #[test]
