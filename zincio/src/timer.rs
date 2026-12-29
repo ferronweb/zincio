@@ -107,10 +107,8 @@ impl TimingWheel {
                 }
             }
 
-            // Level 0 would be global minimum
-            if lvl == 0 {
-                break;
-            }
+            // Continue the loop here, because earlier timers might not have
+            // been cascaded down yet.
         }
 
         min_expiry
@@ -854,5 +852,36 @@ mod tests {
         }
 
         assert_eq!(*counter.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_timing_wheel_l0_edge_case() {
+        let mut wheel = TimingWheel::new();
+
+        let counter = Arc::new(Mutex::new(0));
+        let first = wheel.insert(mock_waker(counter.clone()), 60);
+        let _second = wheel.insert(mock_waker(counter.clone()), 70);
+
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+        assert_eq!(wheel.now(), 60);
+        wheel.remove(first);
+
+        let _first_continued = wheel.insert(mock_waker(counter.clone()), 120);
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+        assert_eq!(wheel.now(), 70); // It should be second, not first_continued!
     }
 }
