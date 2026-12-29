@@ -363,6 +363,18 @@ impl Timer {
         Some(wheel.insert(waker, now + millis))
     }
 
+    /// Whether the timer has not fired yet and will wake the task that `waker` wakes
+    #[inline]
+    pub fn will_wake(&self, handle: TimerHandle, waker: &Waker) -> bool {
+        self.wheel
+            .borrow()
+            .entries
+            .get(handle.slab_index)
+            .is_some_and(|entry| {
+                entry.generation == handle.generation && entry.waker.will_wake(waker)
+            })
+    }
+
     #[inline]
     pub fn cancel(&self, handle: TimerHandle) {
         let mut wheel = self.wheel.borrow_mut();

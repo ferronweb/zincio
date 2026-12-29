@@ -96,6 +96,34 @@ mod tests {
     }
 
     #[test]
+    fn timeout_expires_around_work_that_keeps_waking_its_task() {
+        let rt = crate::executor::Runtime::new(AnyDriver::new_mock());
+        let start = Instant::now();
+        let res = rt.block_on(async move {
+            let busy = std::future::poll_fn(move |cx| {
+                assert!(start.elapsed() < Duration::from_secs(1));
+                cx.waker().wake_by_ref();
+                std::task::Poll::<()>::Pending
+            });
+            timeout(Duration::from_millis(20), busy).await
+        });
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn a_sleep_polled_again_wakes_its_new_task() {
+        use std::{future::Future, pin::pin, task::Poll};
+
+        let rt = crate::executor::Runtime::new(AnyDriver::new_mock());
+        rt.block_on(async {
+            let mut sleep = pin!(sleep(Duration::from_millis(5)));
+            let mut other = std::task::Context::from_waker(std::task::Waker::noop());
+            assert_eq!(sleep.as_mut().poll(&mut other), Poll::Pending);
+            sleep.await;
+        });
+    }
+
+    #[test]
     fn timeout_succeeds_if_future_completes() {
         let rt = crate::executor::Runtime::new(AnyDriver::new_mock());
         let res = rt.block_on(async { timeout(Duration::from_secs(1), async { 123usize }).await });
