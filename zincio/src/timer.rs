@@ -119,8 +119,7 @@ impl TimingWheel {
     /// Insert a timer that expires at the given tick
     #[inline]
     pub fn insert(&mut self, waker: Waker, expiration_tick: u64) -> TimerHandle {
-        let delay = expiration_tick.saturating_sub(self.current_tick);
-        let (level, slot) = Self::calculate_level_and_slot(delay);
+        let (level, slot) = self.calculate_level_and_slot(expiration_tick);
 
         self.generation_counter += 1;
         let generation = self.generation_counter;
@@ -176,11 +175,11 @@ impl TimingWheel {
 
         let mut expired_wakers = Vec::new();
         let start_tick = self.current_tick;
-        self.current_tick += ticks;
+        self.current_tick = self.current_tick.wrapping_add(ticks);
 
         // First, cascade timers from higher levels down to level 0
         // This must happen before processing level 0 slots
-        self.cascade_all_levels(&mut expired_wakers);
+        self.cascade_all_levels(&mut expired_wakers, start_tick, ticks);
 
         let start_slot =
             usize::try_from(start_tick).expect("start_tick fits in usize") & (SLOTS_PER_LEVEL - 1);
@@ -212,15 +211,84 @@ impl TimingWheel {
 
     /// Cascade all timers from higher levels down through the hierarchy
     /// This processes all slots at each level and moves timers to appropriate lower levels
-    fn cascade_all_levels(&mut self, expired_wakers: &mut Vec<Waker>) {
+    fn cascade_all_levels(&mut self, expired_wakers: &mut Vec<Waker>, start_tick: u64, ticks: u64) {
+        let mut cascade_everything_below = false;
         for level in (1..NUM_LEVELS).rev() {
-            self.cascade_level(level, expired_wakers);
+            if cascade_everything_below {
+                // Upper layer has changed, so cascade everything below
+                for slot in 0..SLOTS_PER_LEVEL {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                continue;
+            }
+
+            let start_slot = usize::try_from(start_tick >> (6 * level))
+                .expect("start_tick fits in usize")
+                & (SLOTS_PER_LEVEL - 1);
+            let end_slot = usize::try_from(self.current_tick >> (6 * level))
+                .expect("current_tick fits in usize")
+                & (SLOTS_PER_LEVEL - 1);
+
+            if ticks >= (SLOTS_PER_LEVEL as u64) << (6 * level) {
+                // We've wrapped around at least once, process all slots
+                for slot in 0..SLOTS_PER_LEVEL {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                cascade_everything_below = true;
+            } else if start_slot <= end_slot {
+                // No wrap around, process slots in range
+                for slot in start_slot..=end_slot {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                cascade_everything_below = start_slot != end_slot;
+            } else {
+                // Wrapped around, process from start to end, then 0 to end
+                for slot in start_slot..SLOTS_PER_LEVEL {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                for slot in 0..=end_slot {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                cascade_everything_below = true;
+            }
         }
     }
 
-    /// Process timers at a specific level in the timer wheel
+    /// Process timers at a specific level in the timer wheel. Returns a bool that determines
+    /// whether all timers were expired.
     #[inline]
-    fn process_slot(&mut self, timers_to_process: Vec<usize>, expired_wakers: &mut Vec<Waker>) {
+    fn process_slot(
+        &mut self,
+        timers_to_process: Vec<usize>,
+        expired_wakers: &mut Vec<Waker>,
+    ) -> bool {
+        let mut all_expired = true;
+
         for slab_index in timers_to_process {
             if let Some(entry) = self.entries.get(slab_index) {
                 if entry.expiration_tick <= self.current_tick {
@@ -228,9 +296,10 @@ impl TimingWheel {
                     let entry = self.entries.remove(slab_index);
                     expired_wakers.push(entry.waker);
                 } else {
+                    all_expired = false;
                     // Re-calculate the appropriate level and slot based on remaining delay
-                    let delay = entry.expiration_tick - self.current_tick;
-                    let (new_level, new_slot) = Self::calculate_level_and_slot(delay);
+                    let (new_level, new_slot) =
+                        self.calculate_level_and_slot(entry.expiration_tick);
 
                     if let Some(entry) = self.entries.get_mut(slab_index) {
                         entry.level = new_level;
@@ -241,41 +310,43 @@ impl TimingWheel {
                 }
             }
         }
-    }
 
-    /// Cascade all timers from a specific level down to lower levels
-    fn cascade_level(&mut self, level: usize, expired_wakers: &mut Vec<Waker>) {
-        for slot in 0..SLOTS_PER_LEVEL {
-            let timers_to_cascade: Vec<usize> = std::mem::take(&mut self.wheels[level][slot]);
-            self.process_slot(timers_to_cascade, expired_wakers);
-        }
+        all_expired
     }
 
     /// Process a specific slot at level 0
     fn process_slot_at_level_0(&mut self, slot: usize, expired_wakers: &mut Vec<Waker>) {
         let timers_to_process: Vec<usize> = std::mem::take(&mut self.wheels[0][slot]);
-        self.process_slot(timers_to_process, expired_wakers);
+        let all_expired = self.process_slot(timers_to_process, expired_wakers);
+        if all_expired {
+            self.expiration[0] &= !(1 << slot);
+        }
     }
 
     /// Calculate the appropriate level and slot for a given delay
     #[inline]
-    fn calculate_level_and_slot(delay: u64) -> (usize, usize) {
+    fn calculate_level_and_slot(&self, expiration_tick: u64) -> (usize, usize) {
+        let delay = expiration_tick.saturating_sub(self.current_tick);
         let mut level = 0;
         loop {
             let level_shift = 6 * level;
 
             if level == NUM_LEVELS - 1 {
                 // Top level: use the highest bits
-                let slot = usize::try_from((delay >> level_shift) & (SLOTS_PER_LEVEL as u64 - 1))
-                    .expect("slot index fits in usize");
+                let slot = usize::try_from(
+                    (expiration_tick >> level_shift) & (SLOTS_PER_LEVEL as u64 - 1),
+                )
+                .expect("slot index fits in usize");
                 return (level, slot);
             }
 
             // Check if delay fits in this level
             let max_for_level = ((SLOTS_PER_LEVEL as u64) << level_shift) - 1;
-            if delay <= max_for_level || level == NUM_LEVELS - 1 {
-                let slot = usize::try_from((delay >> level_shift) & (SLOTS_PER_LEVEL as u64 - 1))
-                    .expect("slot index fits in usize");
+            if delay <= max_for_level {
+                let slot = usize::try_from(
+                    (expiration_tick >> level_shift) & (SLOTS_PER_LEVEL as u64 - 1),
+                )
+                .expect("slot index fits in usize");
                 return (level, slot);
             }
 
@@ -659,6 +730,43 @@ mod tests {
     }
 
     #[test]
+    fn test_timing_wheel_boundary_values_absolute() {
+        let counter = Arc::new(Mutex::new(0));
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: exactly 63 (last slot of level 0)
+            let _h1 = wheel.insert(mock_waker(counter.clone()), 63);
+            let expired = wheel.advance(63);
+            assert_eq!(expired.len(), 1);
+        }
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: exactly 64 (first slot of level 1)
+            let _h2 = wheel.insert(mock_waker(counter.clone()), 64);
+            let expired = wheel.advance(64);
+            assert_eq!(expired.len(), 1);
+        }
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: 4095 (last slot of level 1)
+            let _h3 = wheel.insert(mock_waker(counter.clone()), 4095);
+            let expired = wheel.advance(4095);
+            assert_eq!(expired.len(), 1);
+        }
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: 4096 (first slot of level 2)
+            let _h4 = wheel.insert(mock_waker(counter.clone()), 4096);
+            let expired = wheel.advance(4096);
+            assert_eq!(expired.len(), 1);
+        }
+    }
+
+    #[test]
     fn test_timing_wheel_zero_advance() {
         let mut wheel = TimingWheel::new();
         let counter = Arc::new(Mutex::new(0));
@@ -728,5 +836,17 @@ mod tests {
 
         let expired = wheel.advance(50);
         assert_eq!(expired.len(), 1);
+    }
+
+    #[test]
+    fn test_timing_wheel_expires_on_time_after_earlier_ticks() {
+        let mut wheel = TimingWheel::new();
+        let counter = Arc::new(Mutex::new(0));
+
+        let _first = wheel.insert(mock_waker(counter.clone()), 10);
+        assert_eq!(wheel.advance(10).len(), 1);
+
+        let _second = wheel.insert(mock_waker(counter.clone()), 15);
+        assert_eq!(wheel.advance(5).len(), 1);
     }
 }
