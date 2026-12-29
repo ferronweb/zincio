@@ -171,6 +171,8 @@ impl Future for Sleep {
 
         // The pending timer will already wake this task.
         if let Some(handle) = this.handle {
+            // Expired timer handles would lead to `will_wake` returning
+            // `false` anyway, so no risk of that stalling the sleep.
             if timer_rc.will_wake(handle, cx.waker()) {
                 return Poll::Pending;
             }
