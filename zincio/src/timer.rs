@@ -189,20 +189,20 @@ impl TimingWheel {
         if ticks >= SLOTS_PER_LEVEL as u64 {
             // We've wrapped around at least once, process all slots
             for slot in 0..SLOTS_PER_LEVEL {
-                self.process_slot_at_level_0(slot, &mut expired_wakers);
+                self.process_slot(0, slot, &mut expired_wakers);
             }
         } else if start_slot <= end_slot {
             // No wrap around, process slots in range
             for slot in start_slot..=end_slot {
-                self.process_slot_at_level_0(slot, &mut expired_wakers);
+                self.process_slot(0, slot, &mut expired_wakers);
             }
         } else {
             // Wrapped around, process from start to end, then 0 to end
             for slot in start_slot..SLOTS_PER_LEVEL {
-                self.process_slot_at_level_0(slot, &mut expired_wakers);
+                self.process_slot(0, slot, &mut expired_wakers);
             }
             for slot in 0..=end_slot {
-                self.process_slot_at_level_0(slot, &mut expired_wakers);
+                self.process_slot(0, slot, &mut expired_wakers);
             }
         }
 
@@ -217,12 +217,7 @@ impl TimingWheel {
             if cascade_everything_below {
                 // Upper layer has changed, so cascade everything below
                 for slot in 0..SLOTS_PER_LEVEL {
-                    let timers_to_cascade: Vec<usize> =
-                        std::mem::take(&mut self.wheels[level][slot]);
-                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
-                    if all_expired {
-                        self.expiration[level] &= !(1 << slot);
-                    }
+                    self.process_slot(level, slot, expired_wakers);
                 }
                 continue;
             }
@@ -237,56 +232,33 @@ impl TimingWheel {
             if ticks >= (SLOTS_PER_LEVEL as u64) << (6 * level) {
                 // We've wrapped around at least once, process all slots
                 for slot in 0..SLOTS_PER_LEVEL {
-                    let timers_to_cascade: Vec<usize> =
-                        std::mem::take(&mut self.wheels[level][slot]);
-                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
-                    if all_expired {
-                        self.expiration[level] &= !(1 << slot);
-                    }
+                    self.process_slot(level, slot, expired_wakers);
                 }
                 cascade_everything_below = true;
             } else if start_slot <= end_slot {
                 // No wrap around, process slots in range
                 for slot in start_slot..=end_slot {
-                    let timers_to_cascade: Vec<usize> =
-                        std::mem::take(&mut self.wheels[level][slot]);
-                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
-                    if all_expired {
-                        self.expiration[level] &= !(1 << slot);
-                    }
+                    self.process_slot(level, slot, expired_wakers);
                 }
                 cascade_everything_below = start_slot != end_slot;
             } else {
                 // Wrapped around, process from start to end, then 0 to end
                 for slot in start_slot..SLOTS_PER_LEVEL {
-                    let timers_to_cascade: Vec<usize> =
-                        std::mem::take(&mut self.wheels[level][slot]);
-                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
-                    if all_expired {
-                        self.expiration[level] &= !(1 << slot);
-                    }
+                    self.process_slot(level, slot, expired_wakers);
                 }
                 for slot in 0..=end_slot {
-                    let timers_to_cascade: Vec<usize> =
-                        std::mem::take(&mut self.wheels[level][slot]);
-                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
-                    if all_expired {
-                        self.expiration[level] &= !(1 << slot);
-                    }
+                    self.process_slot(level, slot, expired_wakers);
                 }
                 cascade_everything_below = true;
             }
         }
     }
 
-    /// Process timers at a specific level in the timer wheel. Returns a bool that determines
-    /// whether all timers were expired.
+    /// Process timers at a specific level in the timer wheel.
     #[inline]
-    fn process_slot(
-        &mut self,
-        timers_to_process: Vec<usize>,
-        expired_wakers: &mut Vec<Waker>,
-    ) -> bool {
+    fn process_slot(&mut self, level: usize, slot: usize, expired_wakers: &mut Vec<Waker>) {
+        let timers_to_process: Vec<usize> = std::mem::take(&mut self.wheels[level][slot]);
+
         let mut all_expired = true;
 
         for slab_index in timers_to_process {
@@ -296,10 +268,12 @@ impl TimingWheel {
                     let entry = self.entries.remove(slab_index);
                     expired_wakers.push(entry.waker);
                 } else {
-                    all_expired = false;
                     // Re-calculate the appropriate level and slot based on remaining delay
                     let (new_level, new_slot) =
                         self.calculate_level_and_slot(entry.expiration_tick);
+                    if new_level == level && new_slot == slot {
+                        all_expired = false;
+                    }
 
                     if let Some(entry) = self.entries.get_mut(slab_index) {
                         entry.level = new_level;
@@ -311,15 +285,8 @@ impl TimingWheel {
             }
         }
 
-        all_expired
-    }
-
-    /// Process a specific slot at level 0
-    fn process_slot_at_level_0(&mut self, slot: usize, expired_wakers: &mut Vec<Waker>) {
-        let timers_to_process: Vec<usize> = std::mem::take(&mut self.wheels[0][slot]);
-        let all_expired = self.process_slot(timers_to_process, expired_wakers);
         if all_expired {
-            self.expiration[0] &= !(1 << slot);
+            self.expiration[level] &= !(1 << slot);
         }
     }
 
@@ -848,5 +815,44 @@ mod tests {
 
         let _second = wheel.insert(mock_waker(counter.clone()), 15);
         assert_eq!(wheel.advance(5).len(), 1);
+    }
+
+    #[test]
+    fn test_timing_wheel_mixed_wakeups() {
+        /*
+        let _ = timeout(Duration::from_millis(100), sleep(Duration::from_millis(70))).await;
+        sleep(Duration::from_millis(200)).await;
+        */
+
+        let mut wheel = TimingWheel::new();
+        let counter = Arc::new(Mutex::new(0));
+
+        let first = wheel.insert(mock_waker(counter.clone()), 100);
+        let second = wheel.insert(mock_waker(counter.clone()), 70);
+
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+
+        wheel.remove(first);
+        wheel.remove(second);
+
+        let third_expiration_tick = wheel.now() + 200;
+        let _third = wheel.insert(mock_waker(counter.clone()), third_expiration_tick);
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+
+        assert_eq!(*counter.lock().unwrap(), 2);
     }
 }
