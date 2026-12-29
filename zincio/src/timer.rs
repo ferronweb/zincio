@@ -78,6 +78,8 @@ impl TimingWheel {
     }
 
     /// Get the nearest wakeup tick (absolute), if any timer is scheduled.
+    ///
+    /// This is never later than the nearest expiration, but it's earlier if a slot has to be cascaded first.
     #[inline]
     pub fn nearest_wakeup(&mut self) -> Option<std::num::NonZeroU64> {
         let mut min_expiry = None;
@@ -93,19 +95,12 @@ impl TimingWheel {
             #[allow(clippy::cast_possible_truncation)]
             let rotated_bitmap = bitmap.rotate_right(cursor as u32); // Rotate bitmap so the current cursor aligns with bit 0
 
-            // Nearest occupied slot offset
+            // First tick of the nearest occupied slot. Above level 0, its timers are cascaded then
             let offset = rotated_bitmap.trailing_zeros();
-            let target_slot = (cursor + u64::from(offset)) & (SLOTS_PER_LEVEL as u64 - 1);
-
-            // Level 0 has exactly 1-tick precision, higher levels are coarser...
-            #[allow(clippy::cast_possible_truncation)]
-            for timer in &self.wheels[lvl][target_slot as usize] {
-                if let Some(entry) = self.entries.get(*timer) {
-                    if let Some(expiry_tick) = std::num::NonZeroU64::new(entry.expiration_tick) {
-                        if min_expiry.as_ref().is_none_or(|me| expiry_tick < *me) {
-                            min_expiry = Some(expiry_tick);
-                        }
-                    }
+            let slot_tick = (first_tick + u64::from(offset)) << (6 * lvl);
+            if let Some(slot_tick) = std::num::NonZeroU64::new(slot_tick) {
+                if min_expiry.is_none_or(|me| slot_tick < me) {
+                    min_expiry = Some(slot_tick);
                 }
             }
 
@@ -427,6 +422,21 @@ mod tests {
         Waker::from(Arc::new(MockWakerInner(counter)))
     }
 
+    /// Advances from wakeup to wakeup, like the executor, and counts the wakeups before the last one
+    fn advance_to_next_expiration(wheel: &mut TimingWheel) -> (Vec<Waker>, usize) {
+        let mut early_wakeups = 0;
+        loop {
+            let nearest = wheel
+                .nearest_wakeup()
+                .expect("there should be nearest wakeup (but there isn't one)");
+            let expired = wheel.advance(nearest.get() - wheel.now());
+            if !expired.is_empty() {
+                return (expired, early_wakeups);
+            }
+            early_wakeups += 1;
+        }
+    }
+
     #[test]
     fn test_timer_submit_and_deadline() {
         let timer = Timer::new();
@@ -556,7 +566,7 @@ mod tests {
         assert!(!wheel.is_empty());
         assert_eq!(
             wheel.nearest_wakeup(),
-            Some(std::num::NonZeroU64::new(200).unwrap())
+            Some(std::num::NonZeroU64::new(192).unwrap()) // 200 is in the slot from 192 on
         );
 
         wheel.remove(second_handle);
@@ -663,7 +673,7 @@ mod tests {
         let _h1 = wheel.insert(mock_waker(counter.clone()), 100);
         assert_eq!(
             wheel.nearest_wakeup(),
-            Some(std::num::NonZeroU64::new(100).unwrap())
+            Some(std::num::NonZeroU64::new(64).unwrap()) // 100 is in the slot from 64 on
         );
 
         let _h2 = wheel.insert(mock_waker(counter.clone()), 50);
@@ -681,7 +691,7 @@ mod tests {
         wheel.advance(50);
         assert_eq!(
             wheel.nearest_wakeup(),
-            Some(std::num::NonZeroU64::new(100).unwrap())
+            Some(std::num::NonZeroU64::new(64).unwrap()) // 100 is in the slot from 64 on
         );
     }
 
@@ -813,10 +823,17 @@ mod tests {
 
         assert_eq!(
             wheel.nearest_wakeup(),
+            Some(std::num::NonZeroU64::new(64).unwrap())
+        );
+
+        let expired = wheel.advance(14);
+        assert!(expired.is_empty());
+        assert_eq!(
+            wheel.nearest_wakeup(),
             Some(std::num::NonZeroU64::new(100).unwrap())
         );
 
-        let expired = wheel.advance(50);
+        let expired = wheel.advance(36);
         assert_eq!(expired.len(), 1);
     }
 
@@ -845,12 +862,7 @@ mod tests {
         let first = wheel.insert(mock_waker(counter.clone()), 100);
         let second = wheel.insert(mock_waker(counter.clone()), 70);
 
-        let advance_by = wheel
-            .nearest_wakeup()
-            .expect("there should be nearest wakeup (but there isn't one)")
-            .get()
-            - wheel.now();
-        for waker in wheel.advance(advance_by) {
+        for waker in advance_to_next_expiration(&mut wheel).0 {
             waker.wake();
         }
 
@@ -859,12 +871,7 @@ mod tests {
 
         let third_expiration_tick = wheel.now() + 200;
         let _third = wheel.insert(mock_waker(counter.clone()), third_expiration_tick);
-        let advance_by = wheel
-            .nearest_wakeup()
-            .expect("there should be nearest wakeup (but there isn't one)")
-            .get()
-            - wheel.now();
-        for waker in wheel.advance(advance_by) {
+        for waker in advance_to_next_expiration(&mut wheel).0 {
             waker.wake();
         }
 
@@ -879,24 +886,14 @@ mod tests {
         let first = wheel.insert(mock_waker(counter.clone()), 60);
         let _second = wheel.insert(mock_waker(counter.clone()), 70);
 
-        let advance_by = wheel
-            .nearest_wakeup()
-            .expect("there should be nearest wakeup (but there isn't one)")
-            .get()
-            - wheel.now();
-        for waker in wheel.advance(advance_by) {
+        for waker in advance_to_next_expiration(&mut wheel).0 {
             waker.wake();
         }
         assert_eq!(wheel.now(), 60);
         wheel.remove(first);
 
         let _first_continued = wheel.insert(mock_waker(counter.clone()), 120);
-        let advance_by = wheel
-            .nearest_wakeup()
-            .expect("there should be nearest wakeup (but there isn't one)")
-            .get()
-            - wheel.now();
-        for waker in wheel.advance(advance_by) {
+        for waker in advance_to_next_expiration(&mut wheel).0 {
             waker.wake();
         }
         assert_eq!(wheel.now(), 70); // It should be second, not first_continued!
@@ -914,12 +911,7 @@ mod tests {
             waker.wake();
         }
 
-        let advance_by = wheel
-            .nearest_wakeup()
-            .expect("there should be nearest wakeup (but there isn't one)")
-            .get()
-            - wheel.now();
-        for waker in wheel.advance(advance_by) {
+        for waker in advance_to_next_expiration(&mut wheel).0 {
             waker.wake();
         }
         assert_eq!(wheel.now(), 100);
@@ -936,7 +928,25 @@ mod tests {
         // Level 1, in the slot of the current tick
         let _full_turn = wheel.insert(mock_waker(counter.clone()), 40 + 4080);
         let _nearest = wheel.insert(mock_waker(counter.clone()), 40 + 100);
-        assert_eq!(wheel.nearest_wakeup(), std::num::NonZeroU64::new(140));
+        assert_eq!(wheel.nearest_wakeup(), std::num::NonZeroU64::new(128)); // 140 is in the slot from 128 on
+    }
+
+    #[test]
+    fn test_timing_wheel_early_wakeups() {
+        for level in 0..NUM_LEVELS {
+            for start in [0, 1, 63, 64, 100, 4095, 4096, 300_000] {
+                for delay in [1u64 << (6 * level), (64 << (6 * level)) - 1] {
+                    let mut wheel = TimingWheel::new();
+                    wheel.advance(start);
+                    let _handle = wheel.insert(mock_waker(Arc::new(Mutex::new(0))), start + delay);
+
+                    let (expired, early_wakeups) = advance_to_next_expiration(&mut wheel);
+                    assert_eq!(expired.len(), 1);
+                    assert_eq!(wheel.now(), start + delay);
+                    assert!(early_wakeups <= level); // At most one per level above 0
+                }
+            }
+        }
     }
 
     #[test]
@@ -978,12 +988,20 @@ mod tests {
                 }
 
                 let nearest = timers.iter().map(|(deadline, _)| *deadline).min();
-                assert_eq!(
-                    wheel.nearest_wakeup().map(std::num::NonZeroU64::get),
-                    nearest
-                );
+                let wakeup = wheel.nearest_wakeup().map(std::num::NonZeroU64::get);
+                assert_eq!(wakeup.is_some(), nearest.is_some());
+                assert!(wakeup.is_none_or(|tick| tick > wheel.now()));
+                assert!(wakeup <= nearest);
                 assert_eq!(wheel.entries.len(), timers.len());
             }
+
+            timers.sort_unstable_by_key(|(deadline, _)| *deadline);
+            for same_deadline in timers.chunk_by(|a, b| a.0 == b.0) {
+                let (expired, _) = advance_to_next_expiration(&mut wheel);
+                assert_eq!(wheel.now(), same_deadline[0].0);
+                assert_eq!(expired.len(), same_deadline.len());
+            }
+            assert!(wheel.is_empty());
         }
     }
 }
