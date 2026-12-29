@@ -884,4 +884,27 @@ mod tests {
         }
         assert_eq!(wheel.now(), 70); // It should be second, not first_continued!
     }
+
+    #[test]
+    fn test_timing_wheel_lu_edge_case() {
+        let mut wheel = TimingWheel::new();
+
+        let counter = Arc::new(Mutex::new(0));
+        let _first = wheel.insert(mock_waker(counter.clone()), 100);
+        let _second = wheel.insert(mock_waker(counter.clone()), 4085);
+
+        for waker in wheel.advance(50) {
+            waker.wake();
+        }
+
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+        assert_eq!(wheel.now(), 100);
+    }
 }
