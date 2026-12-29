@@ -380,15 +380,12 @@ impl Timer {
 
         let mut instant = self.instant.borrow_mut();
         let mut wheel = self.wheel.borrow_mut();
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(*instant);
-        *instant = now;
+        let elapsed = Instant::now().saturating_duration_since(*instant);
+        let ticks = u64::try_from(elapsed.as_millis()).expect("elapsed milliseconds fit in u64");
+        *instant += Duration::from_millis(ticks); // Round up to the tick resolution (1ms)
         let mut woken_up = false;
-        // Advance the timer wheel
-        for waker in wheel
-            .advance(u64::try_from(elapsed.as_millis()).expect("elapsed milliseconds fit in u64"))
-        {
-            // Wake the pending tasks
+
+        for waker in wheel.advance(ticks) {
             waker.wake();
             woken_up = true;
         }
@@ -458,6 +455,24 @@ mod tests {
 
         let (deadline, _woken_up) = timer.spin_and_get_deadline();
         assert!(deadline.is_none());
+    }
+
+    #[test]
+    fn test_timer_expires_when_spun_more_often_than_a_tick() {
+        let timer = Timer::new();
+        let counter = Arc::new(Mutex::new(0));
+        let waker = mock_waker(counter.clone());
+
+        let start = Instant::now();
+        let _handle = timer.submit(start + Duration::from_millis(20), waker);
+
+        while *counter.lock().unwrap() == 0 {
+            assert!(start.elapsed() < Duration::from_millis(200)); // 10x the delay
+            std::thread::sleep(Duration::from_micros(50)); // 50us < 1ms
+            timer.spin_and_get_deadline();
+        }
+
+        assert!(start.elapsed() > Duration::from_millis(19)); // 20ms - 1ms for some headroom
     }
 
     #[test]
