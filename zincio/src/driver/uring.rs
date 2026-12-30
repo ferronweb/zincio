@@ -537,7 +537,7 @@ impl Driver for UringDriver {
             let ring = self.ring.borrow_mut();
             let _ = ring.submitter().register_sync_cancel(
                 Some(Timespec::new().nsec(0).sec(0)),
-                types::CancelBuilder::fd(types::Fd(handle.handle)),
+                types::CancelBuilder::fd(types::Fd(handle.handle)).all(),
             );
         }
 
@@ -682,5 +682,69 @@ impl Driver for UringDriver {
         if let Some(c) = state.completions.get_mut(token) {
             c.ignored_data = Some(data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::task::Waker;
+
+    use mio::Interest;
+
+    use crate::driver::{AnyDriver, RegistrationMode};
+    use crate::fd_inner::InnerRawHandle;
+
+    fn driver() -> Rc<AnyDriver> {
+        Rc::new(AnyDriver::new_uring_with_entries(8).expect("Failed to create UringDriver"))
+    }
+
+    fn poll_handle(driver: &Rc<AnyDriver>, socket: &UnixStream) -> InnerRawHandle {
+        InnerRawHandle::new_with_driver_and_mode(
+            driver,
+            socket.as_raw_fd(),
+            Interest::READABLE | Interest::WRITABLE,
+            RegistrationMode::Poll,
+        )
+        .expect("failed to register socket")
+    }
+
+    fn wait_for(driver: &AnyDriver, handle: &InnerRawHandle, interest: Interest) {
+        driver
+            .submit_poll(handle, Waker::noop().clone(), interest)
+            .expect("failed to submit poll");
+    }
+
+    /// Whether the other end of `peer` is gone, without reading or writing, which would
+    /// complete a poll that is left on it.
+    fn other_end_is_gone(peer: &UnixStream) -> bool {
+        let mut poll = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        unsafe { libc::poll(&raw mut poll, 1, 500) };
+        poll.revents & libc::POLLHUP != 0
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_socket_closed_while_it_waits_both_ways_is_gone() {
+        let driver = driver();
+        let (mut socket, peer) = UnixStream::pair().unwrap();
+        // Full, so that the write poll stays pending.
+        socket.set_nonblocking(true).unwrap();
+        while socket.write(&[0; 4096]).is_ok() {}
+        let handle = poll_handle(&driver, &socket);
+        wait_for(&driver, &handle, Interest::READABLE);
+        wait_for(&driver, &handle, Interest::WRITABLE);
+        driver.flush();
+        drop(handle);
+        drop(socket);
+        assert!(other_end_is_gone(&peer));
     }
 }
