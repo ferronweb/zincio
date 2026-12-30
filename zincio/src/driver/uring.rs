@@ -534,7 +534,11 @@ impl Driver for UringDriver {
         };
         if in_flight {
             // Cancel any pending io_uring operations for this handle
-            let ring = self.ring.borrow_mut();
+            let mut ring = self.ring.borrow_mut();
+            // The kernel cancels only what it has; the rest would go to the next owner of the fd.
+            if !ring.submission().is_empty() {
+                let _ = ring.submit();
+            }
             let _ = ring.submitter().register_sync_cancel(
                 Some(Timespec::new().nsec(0).sec(0)),
                 types::CancelBuilder::fd(types::Fd(handle.handle)).all(),
@@ -745,6 +749,26 @@ mod tests {
         driver.flush();
         drop(handle);
         drop(socket);
+        assert!(other_end_is_gone(&peer));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_poll_not_submitted_yet_does_not_go_to_the_next_socket() {
+        let driver = driver();
+        let (first, _first_peer) = UnixStream::pair().unwrap();
+        let (second, peer) = UnixStream::pair().unwrap();
+        let handle = poll_handle(&driver, &first);
+        wait_for(&driver, &handle, Interest::READABLE);
+        drop(handle);
+        // `second` takes over the number of the closed socket.
+        // SAFETY: both are open sockets, and `first` stays the owner of its number.
+        unsafe { libc::dup2(second.as_raw_fd(), first.as_raw_fd()) };
+        drop(second);
+        let handle = poll_handle(&driver, &first);
+        driver.flush();
+        drop(handle);
+        drop(first);
         assert!(other_end_is_gone(&peer));
     }
 }
