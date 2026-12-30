@@ -1,4 +1,4 @@
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::rc::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,8 @@ pub struct Task {
     pub thread_id: std::thread::ThreadId,
     pub waiting: Arc<AtomicBool>,
     pub interrupt_pending: Arc<AtomicBool>,
+    /// Where the runtime's list has this task; only the runtime's thread uses it.
+    pub place: Cell<usize>,
 }
 
 impl Task {

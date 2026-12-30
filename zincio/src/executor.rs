@@ -26,7 +26,7 @@
 //! - Tasks are polled in batches for better performance.
 //! - The runtime supports timers, blocking pools, and file I/O offloading via features.
 
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -442,12 +442,12 @@ pub(crate) struct RuntimeInner {
     next_task: Rc<RefCell<VecDeque<Arc<Task>>>>,
     remote_queue: Arc<SegQueue<Arc<Task>>>,
     driver: Rc<AnyDriver>,
-    /// Every task spawned and not yet freed, so dropping the runtime can drop the futures
+    /// Every task spawned and not yet finished, so dropping the runtime can drop the futures
     /// of those still waiting: a waiting task is kept alive by its waker, held by the
     /// driver or the timer its future keeps alive in turn.
     tasks: RefCell<Vec<std::sync::Weak<Task>>>,
-    /// The length of `tasks` at which the freed ones are swept out.
-    sweep_at: std::cell::Cell<usize>,
+    /// The length of `tasks` at which those dropped unfinished are swept out.
+    sweep_at: Cell<usize>,
     waiting: Arc<AtomicBool>,
     interrupt_pending: Arc<AtomicBool>,
     blocking_pool: Option<Box<dyn BlockingThreadPool>>,
@@ -506,6 +506,7 @@ impl RuntimeInner {
             interruptor: self.driver.get_interruptor(),
             waiting: Arc::clone(&self.waiting),
             interrupt_pending: Arc::clone(&self.interrupt_pending),
+            place: Cell::new(0),
         });
 
         self.track(&task);
@@ -530,19 +531,58 @@ impl RuntimeInner {
             interruptor: self.driver.get_interruptor(),
             waiting: Arc::clone(&self.waiting),
             interrupt_pending: Arc::clone(&self.interrupt_pending),
+            place: Cell::new(0),
         });
         self.track(&task);
         self.enqueue(task);
     }
 
-    /// Notes a new task, sweeping out freed ones whenever the list has doubled.
+    /// Notes a new task, sweeping out those dropped unfinished whenever the list has doubled.
     #[inline]
     fn track(&self, task: &Arc<Task>) {
         let mut tasks = self.tasks.borrow_mut();
+        task.place.set(tasks.len());
         tasks.push(Arc::downgrade(task));
         if tasks.len() >= self.sweep_at.get() {
-            tasks.retain(|task| task.strong_count() > 0);
-            self.sweep_at.set((tasks.len() * 2).max(TASK_SWEEP_MIN));
+            drop(tasks);
+            self.sweep();
+        }
+    }
+
+    /// Takes the tasks dropped unfinished off the list and renumbers the others.
+    fn sweep(&self) {
+        // Tasks whose last waker went during the sweep: dropping a future may spawn.
+        let mut last = Vec::new();
+        let mut tasks = self.tasks.borrow_mut();
+        let mut place = 0;
+        tasks.retain(|task| {
+            let Some(task) = task.upgrade() else {
+                return false;
+            };
+            task.place.set(place);
+            if let Some(task) = Arc::into_inner(task) {
+                last.push(task);
+                return false;
+            }
+            place += 1;
+            true
+        });
+        self.sweep_at.set((tasks.len() * 2).max(TASK_SWEEP_MIN));
+        drop(tasks);
+        drop(last);
+    }
+
+    /// Takes a finished task off the list: it has no future left to drop.
+    #[inline]
+    fn untrack(&self, task: &Task) {
+        let place = task.place.get();
+        let mut tasks = self.tasks.borrow_mut();
+        tasks.swap_remove(place);
+        let moved = tasks.get(place).and_then(std::sync::Weak::upgrade);
+        // `moved` may be the last reference by now, and dropping a future may spawn.
+        drop(tasks);
+        if let Some(moved) = moved {
+            moved.place.set(place);
         }
     }
 
@@ -679,7 +719,7 @@ impl Runtime {
                 remote_queue: Arc::new(SegQueue::new()),
                 driver: Rc::new(driver),
                 tasks: RefCell::new(Vec::new()),
-                sweep_at: std::cell::Cell::new(TASK_SWEEP_MIN),
+                sweep_at: Cell::new(TASK_SWEEP_MIN),
                 waiting: Arc::new(AtomicBool::new(false)),
                 interrupt_pending: Arc::new(AtomicBool::new(false)),
                 blocking_pool,
@@ -835,6 +875,8 @@ impl Runtime {
                     if future.as_mut().poll(&mut context).is_pending() {
                         let mut future_slot = task.future.borrow_mut();
                         *future_slot = Some(future);
+                    } else {
+                        inner.untrack(&task);
                     }
                 }
             }
@@ -896,6 +938,139 @@ mod tests {
             handle * 2
         });
         assert_eq!(value, 42);
+    }
+
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(move |cx| {
+            if yielded {
+                return Poll::Ready(());
+            }
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+
+    /// Spawns a task that waits until its sender is dropped.
+    fn spawn_gated() -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::async_channel::<()>();
+        spawn_detached(async move {
+            let _ = rx.await;
+        });
+        tx
+    }
+
+    fn assert_places(inner: &RuntimeInner) {
+        for (index, task) in inner.tasks.borrow().iter().enumerate() {
+            if let Some(task) = task.upgrade() {
+                assert_eq!(task.place.get(), index);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_task_leaves_the_list_at_once() {
+        let runtime = crate::executor::Runtime::new(AnyDriver::new_mock());
+        let inner = runtime.inner.clone().expect("runtime");
+        runtime.block_on(async move {
+            let waiting = spawn_gated();
+            for _ in 0..10 {
+                spawn(async {}).await;
+                yield_once().await;
+                assert_eq!(inner.tasks.borrow().len(), 1);
+            }
+            drop(waiting);
+            yield_once().await;
+            assert!(inner.tasks.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn places_follow_tasks_finishing_in_any_order() {
+        const TASKS: usize = 101;
+        for step in [1, 2, 37, 64, TASKS - 1] {
+            let runtime = crate::executor::Runtime::new(AnyDriver::new_mock());
+            let inner = runtime.inner.clone().expect("runtime");
+            runtime.block_on(async move {
+                let mut gates: Vec<_> = (0..TASKS).map(|_| Some(spawn_gated())).collect();
+                yield_once().await;
+                let mut late = Vec::new();
+                for turn in 0..TASKS {
+                    gates[turn * step % TASKS] = None;
+                    if turn % 3 == 0 {
+                        late.push(spawn_gated());
+                    }
+                    yield_once().await;
+                    assert_eq!(inner.tasks.borrow().len(), TASKS - turn - 1 + late.len());
+                    assert_places(&inner);
+                }
+                drop(late);
+                yield_once().await;
+                assert!(inner.tasks.borrow().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn tasks_dropped_unfinished_are_swept() {
+        let runtime = crate::executor::Runtime::new(AnyDriver::new_mock());
+        let inner = runtime.inner.clone().expect("runtime");
+        runtime.block_on(async move {
+            let mut gates = Vec::new();
+            for turn in 0..1000 {
+                if turn % 100 == 0 {
+                    gates.push(spawn_gated());
+                }
+                // Nothing holds a waker of this task, so it is dropped after its first poll.
+                spawn_detached(std::future::pending());
+                yield_once().await;
+                assert!(inner.tasks.borrow().len() <= TASK_SWEEP_MIN);
+                assert_places(&inner);
+            }
+            while gates.pop().is_some() {
+                yield_once().await;
+                assert_places(&inner);
+            }
+        });
+    }
+
+    #[test]
+    fn a_dropped_runtime_drops_every_unfinished_future() {
+        struct CountDrop(Rc<Cell<usize>>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let runtime = crate::executor::Runtime::new(AnyDriver::new_mock());
+        let dropped = Rc::new(Cell::new(0));
+        let count = Rc::clone(&dropped);
+        let gates = runtime.block_on(async move {
+            let mut gates: Vec<_> = (0..200)
+                .map(|_| {
+                    let (tx, rx) = oneshot::async_channel::<()>();
+                    let guard = CountDrop(Rc::clone(&count));
+                    spawn_detached(async move {
+                        let _guard = guard;
+                        let _ = rx.await;
+                    });
+                    Some(tx)
+                })
+                .collect();
+            yield_once().await;
+            for gate in gates.iter_mut().step_by(3) {
+                *gate = None;
+            }
+            yield_once().await;
+            assert_eq!(count.get(), 67);
+            gates
+        });
+        drop(runtime);
+        assert_eq!(dropped.get(), 200);
+        drop(gates);
     }
 
     #[test]
