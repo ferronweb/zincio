@@ -24,6 +24,8 @@ const KEY_KIND_MASK: u64 = (1u64 << KEY_KIND_BITS) - 1;
 const POLL_READ_KEY_KIND: u8 = 0;
 const COMPLETION_KEY_KIND: u8 = 1;
 const POLL_WRITE_KEY_KIND: u8 = 2;
+// A poll's key: 32 bits of generation, 30 bits of token, 2 bits of kind.
+const POLL_GENERATION_SHIFT: u64 = 32;
 
 pub struct UringInterruptor {
     eventfd: std::sync::Weak<RawFd>,
@@ -50,6 +52,8 @@ impl Interruptor for UringInterruptor {
 
 struct PollRegistration {
     fd: RawFd,
+    /// In the key of its polls: a completion for an earlier owner of the token is not for it.
+    generation: u32,
     waiter_read: Option<Waker>,
     poll_read_armed: bool,
     waiter_write: Option<Waker>,
@@ -68,6 +72,7 @@ struct Completion {
 }
 
 struct DriverState {
+    next_generation: u32,
     registrations: Slab<HandleRegistration>,
     completions: Slab<Completion>,
 }
@@ -112,6 +117,7 @@ impl UringDriver {
         let driver = Self {
             ring: RefCell::new(ring),
             state: RefCell::new(DriverState {
+                next_generation: 0,
                 registrations: Slab::with_capacity(entries as usize),
                 completions: Slab::with_capacity(entries as usize),
             }),
@@ -144,13 +150,22 @@ impl UringDriver {
     }
 
     #[inline]
-    fn encode_poll_key(token: Token, write: bool) -> u64 {
+    fn encode_poll_key(token: Token, generation: u32, write: bool) -> u64 {
         let kind = if write {
             POLL_WRITE_KEY_KIND
         } else {
             POLL_READ_KEY_KIND
         };
-        ((token.0 as u64) << KEY_KIND_BITS) | u64::from(kind)
+        (u64::from(generation) << POLL_GENERATION_SHIFT)
+            | ((token.0 as u64) << KEY_KIND_BITS)
+            | u64::from(kind)
+    }
+
+    /// The token and generation of a poll's key.
+    #[inline]
+    fn decode_poll_key(key: u64) -> (Token, u32) {
+        let token = (key & ((1 << POLL_GENERATION_SHIFT) - 1)) >> KEY_KIND_BITS;
+        (Token(token as usize), (key >> POLL_GENERATION_SHIFT) as u32)
     }
 
     #[inline]
@@ -208,13 +223,14 @@ impl UringDriver {
     fn push_poll_add(
         &self,
         token: Token,
+        generation: u32,
         fd: RawFd,
         poll_mask: u32,
         write: bool,
     ) -> Result<(), io::Error> {
         let entry = opcode::PollAdd::new(types::Fd(fd), poll_mask)
             .build()
-            .user_data(Self::encode_poll_key(token, write));
+            .user_data(Self::encode_poll_key(token, generation, write));
         self.push_entry(&entry)
     }
 
@@ -360,15 +376,17 @@ impl UringDriver {
                 continue;
             }
 
-            let token = Self::decode_token(key);
             let key_kind = Self::decode_key_kind(key);
 
             if key_kind == POLL_READ_KEY_KIND || key_kind == POLL_WRITE_KEY_KIND {
                 // Wake the side whose poll this was: the registration's other
                 // poll, if armed, is still in flight.
                 let write = key_kind == POLL_WRITE_KEY_KIND;
+                let (token, generation) = Self::decode_poll_key(key);
                 let waiter = match state.registrations.get_mut(token.0) {
-                    Some(HandleRegistration::Poll(registration)) => {
+                    Some(HandleRegistration::Poll(registration))
+                        if registration.generation == generation =>
+                    {
                         if write {
                             registration.poll_write_armed = false;
                             registration.waiter_write.take()
@@ -385,6 +403,7 @@ impl UringDriver {
                 continue;
             }
 
+            let token = Self::decode_token(key);
             let mut remove_completion = false;
             let waiter = match state.completions.get_mut(token.0) {
                 Some(completion) => {
@@ -478,6 +497,8 @@ impl Driver for UringDriver {
         mode: RegistrationMode,
     ) -> Result<Token, io::Error> {
         let mut state = self.state.borrow_mut();
+        let generation = state.next_generation;
+        state.next_generation = generation.wrapping_add(1);
         let entry = state.registrations.vacant_entry();
         let token = Token(entry.key());
 
@@ -488,6 +509,7 @@ impl Driver for UringDriver {
             RegistrationMode::Poll => {
                 entry.insert(HandleRegistration::Poll(PollRegistration {
                     fd: handle.handle,
+                    generation,
                     waiter_read: None,
                     poll_read_armed: false,
                     waiter_write: None,
@@ -534,10 +556,14 @@ impl Driver for UringDriver {
         };
         if in_flight {
             // Cancel any pending io_uring operations for this handle
-            let ring = self.ring.borrow_mut();
+            let mut ring = self.ring.borrow_mut();
+            // The kernel cancels only what it has; the rest would go to the next owner of the fd.
+            if !ring.submission().is_empty() {
+                let _ = ring.submit();
+            }
             let _ = ring.submitter().register_sync_cancel(
                 Some(Timespec::new().nsec(0).sec(0)),
-                types::CancelBuilder::fd(types::Fd(handle.handle)),
+                types::CancelBuilder::fd(types::Fd(handle.handle)).all(),
             );
         }
 
@@ -606,12 +632,12 @@ impl Driver for UringDriver {
                 } else {
                     registration.poll_read_armed = true;
                 }
-                Some((registration.fd, desired_mask))
+                Some((registration.generation, registration.fd, desired_mask))
             }
         };
 
-        if let Some((fd, poll_mask)) = poll_spec {
-            if let Err(submit_err) = self.push_poll_add(token, fd, poll_mask, write) {
+        if let Some((generation, fd, poll_mask)) = poll_spec {
+            if let Err(submit_err) = self.push_poll_add(token, generation, fd, poll_mask, write) {
                 let mut state = self.state.borrow_mut();
                 if let Some(HandleRegistration::Poll(registration)) =
                     state.registrations.get_mut(token.0)
@@ -681,6 +707,118 @@ impl Driver for UringDriver {
         let mut state = self.state.borrow_mut();
         if let Some(c) = state.completions.get_mut(token) {
             c.ignored_data = Some(data);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::task::Waker;
+
+    use mio::Interest;
+
+    use crate::driver::{AnyDriver, RegistrationMode};
+    use crate::fd_inner::InnerRawHandle;
+
+    fn driver() -> Rc<AnyDriver> {
+        Rc::new(AnyDriver::new_uring_with_entries(8).expect("Failed to create UringDriver"))
+    }
+
+    fn poll_handle(driver: &Rc<AnyDriver>, socket: &UnixStream) -> InnerRawHandle {
+        InnerRawHandle::new_with_driver_and_mode(
+            driver,
+            socket.as_raw_fd(),
+            Interest::READABLE | Interest::WRITABLE,
+            RegistrationMode::Poll,
+        )
+        .expect("failed to register socket")
+    }
+
+    fn wait_for(driver: &AnyDriver, handle: &InnerRawHandle, interest: Interest) {
+        driver
+            .submit_poll(handle, Waker::noop().clone(), interest)
+            .expect("failed to submit poll");
+    }
+
+    /// Whether the other end of `peer` is gone, without reading or writing, which would
+    /// complete a poll that is left on it.
+    fn other_end_is_gone(peer: &UnixStream) -> bool {
+        let mut poll = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        unsafe { libc::poll(&raw mut poll, 1, 500) };
+        poll.revents & libc::POLLHUP != 0
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_socket_closed_while_it_waits_both_ways_is_gone() {
+        let driver = driver();
+        let (mut socket, peer) = UnixStream::pair().unwrap();
+        // Full, so that the write poll stays pending.
+        socket.set_nonblocking(true).unwrap();
+        while socket.write(&[0; 4096]).is_ok() {}
+        let handle = poll_handle(&driver, &socket);
+        wait_for(&driver, &handle, Interest::READABLE);
+        wait_for(&driver, &handle, Interest::WRITABLE);
+        driver.flush();
+        drop(handle);
+        drop(socket);
+        assert!(other_end_is_gone(&peer));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_poll_not_submitted_yet_does_not_go_to_the_next_socket() {
+        let driver = driver();
+        let (first, _first_peer) = UnixStream::pair().unwrap();
+        let (second, peer) = UnixStream::pair().unwrap();
+        let handle = poll_handle(&driver, &first);
+        wait_for(&driver, &handle, Interest::READABLE);
+        drop(handle);
+        // `second` takes over the number of the closed socket.
+        // SAFETY: both are open sockets, and `first` stays the owner of its number.
+        unsafe { libc::dup2(second.as_raw_fd(), first.as_raw_fd()) };
+        drop(second);
+        let handle = poll_handle(&driver, &first);
+        driver.flush();
+        drop(handle);
+        drop(first);
+        assert!(other_end_is_gone(&peer));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_poll_of_a_closed_socket_does_not_complete_the_next_ones() {
+        // Cancelled by the close, or completed just before it.
+        for completed in [false, true] {
+            let driver = driver();
+            let (first, mut first_peer) = UnixStream::pair().unwrap();
+            let handle = poll_handle(&driver, &first);
+            let token = handle.token();
+            wait_for(&driver, &handle, Interest::READABLE);
+            driver.flush();
+            if completed {
+                first_peer.write_all(b"x").unwrap();
+            }
+            drop(handle);
+            drop(first);
+            let (second, peer) = UnixStream::pair().unwrap();
+            let handle = poll_handle(&driver, &second);
+            assert_eq!(handle.token(), token);
+            wait_for(&driver, &handle, Interest::READABLE);
+            driver.flush();
+            driver.flush();
+            drop(handle);
+            drop(second);
+            assert!(other_end_is_gone(&peer), "completed: {completed}");
         }
     }
 }
