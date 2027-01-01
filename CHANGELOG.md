@@ -4,6 +4,7 @@
 
 **Not yet released**
 
+- Fixed a bug with closed socket staying open when something was still waiting on it, when using the `io_uring` driver ([GitHub issue](https://github.com/ferronweb/zincio/issues/53))
 - Fixed short sleeps and timeouts being up to 64ms late ([GitHub issue](https://github.com/ferronweb/zincio/issues/46))
 - Fixed sleeps ending up being late while the runtime is busy with short tasks ([GitHub issue](https://github.com/ferronweb/zincio/issues/47)).
 - Improved the expiration-tracking performance of an internal timing wheel (used when using time-based operations from `zincio`).
